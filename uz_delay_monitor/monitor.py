@@ -237,7 +237,7 @@ def check_uz_vezemo():
             return {}
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        rows = soup.find_all("tr", class_=lambda c: c and "delay-row" in c)
+        rows = soup.find_all("tr", class_=lambda c: c and "delay-row" in c and "delay-row__detail" not in c)
 
         for row in rows:
             num_tag = row.find(class_="js-delay-train-number")
@@ -258,7 +258,7 @@ def check_uz_vezemo():
                 route = " ".join(conn_tag.get_text().split()) if conn_tag else ""
                 row_text = " ".join(row.get_text().split())
 
-                # 1. Фільтр за регіоном (відсікаємо Зміїв/Харків тощо)
+                # 1. Фільтр за регіоном
                 if not is_route_allowed(route or row_text):
                     continue
 
@@ -276,9 +276,26 @@ def check_uz_vezemo():
                 if not is_delay_sufficient(delay_val):
                     continue
 
-                # 4. Витягуємо станцію затримки (якщо вказана в рядку таблиці)
-                station_match = re.search(r"((?:зі?|від|по)\s+(?:ст\.|станції)\s+[^,\n\(\)]+)", row_text, re.IGNORECASE)
-                station_info = station_match.group(1).strip() if station_match else ""
+                # 4. Шукаємо поточну пройдену станцію у сусідніх рядках деталізації маршруту
+                station_info = ""
+                passed_stations = []
+                for sibling in row.find_next_siblings("tr"):
+                    sib_classes = sibling.get("class") or []
+                    # Якщо дійшли до наступного поїзда — зупиняємось
+                    if "delay-row" in sib_classes and "delay-row__detail" not in sib_classes:
+                        break
+                    if "delay-row__detail" in sib_classes:
+                        st_tag = sibling.find(class_="delay-detail__station")
+                        st_name = " ".join(st_tag.get_text().split()) if st_tag else ""
+                        if "delay-row__detail--last-passed" in sib_classes and st_name:
+                            station_info = f"ст. {st_name.title()}"
+                            break
+                        if "delay-row__detail--passed" in sib_classes and st_name:
+                            passed_stations.append(st_name.title())
+
+                # Резервний варіант, якщо класу --last-passed немає, беремо останню пройдену
+                if not station_info and passed_stations:
+                    station_info = f"ст. {passed_stations[-1]}"
 
                 line = f"{matched_id} {route}".strip()
                 formatted = format_train_message(line, matched_id, delay_val, station_info)
