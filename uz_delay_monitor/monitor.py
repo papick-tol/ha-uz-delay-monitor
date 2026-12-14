@@ -37,7 +37,7 @@ MQTT_PORT = int(config.get("mqtt_port") or os.getenv("MQTT_PORT", 1883))
 MQTT_USER = str(config.get("mqtt_user") or os.getenv("MQTT_USER", "")).strip()
 MQTT_PASSWORD = str(config.get("mqtt_password") or os.getenv("MQTT_PASSWORD", "")).strip()
 
-# Нові параметри фільтрації з налаштувань аддона
+# Параметри фільтрації з налаштувань аддона
 MIN_DELAY_MINUTES = int(config.get("min_delay_minutes", 0))
 IGNORED_KEYWORDS = [str(x).strip().lower() for x in config.get("ignored_keywords", []) if str(x).strip()]
 ALLOWED_KEYWORDS = [str(x).strip().lower() for x in config.get("allowed_keywords", []) if str(x).strip()]
@@ -163,7 +163,8 @@ def is_delay_sufficient(delay_val):
 
 def is_train_relevant(train_id):
     """
-    Відсікає поїзди, графік прибуття яких минув понад 90 хвилин тому.
+    Відсікає поїзди, графік прибуття яких минув понад 90 хвилин тому,
+    або до відправлення яких ще понад 2 години.
     """
     schedule = TRAIN_SCHEDULES.get(train_id, "").strip()
     if not schedule:
@@ -196,7 +197,7 @@ def is_train_relevant(train_id):
         log(f"Помилка розкладу для {train_id}: {e}")
         return True
 
-def format_train_message(line, train_id, delay_val=None):
+def format_train_message(line, train_id, delay_val=None, station_info=None):
     schedule = TRAIN_SCHEDULES.get(train_id, "").strip()
     clean_line = line.replace("**", "").strip()
     clean_line = re.sub(r"^[🚊🚆➡️\s]+", "", clean_line)
@@ -216,6 +217,9 @@ def format_train_message(line, train_id, delay_val=None):
             delay_line = f"⚠️ затримка {val}"
         else:
             delay_line = "⚠️ затримка: час уточнюється"
+
+    if station_info:
+        delay_line += f" ({station_info})"
 
     sched_block = f"\n🕒 Графік: {schedule}" if schedule else ""
     return f"🚆 Укрзалізниця: Затримка\n{clean_route}{sched_block}\n{delay_line}"
@@ -268,17 +272,22 @@ def check_uz_vezemo():
                 else:
                     delay_val = "час уточнюється"
 
-                # 3. Фільтр за мінімальним порогом хвилин (відсікаємо +0:01 / +0:02)
+                # 3. Фільтр за мінімальним порогом хвилин
                 if not is_delay_sufficient(delay_val):
                     continue
 
+                # 4. Витягуємо станцію затримки (якщо вказана в рядку таблиці)
+                station_match = re.search(r"((?:зі?|від|по)\s+(?:ст\.|станції)\s+[^,\n\(\)]+)", row_text, re.IGNORECASE)
+                station_info = station_match.group(1).strip() if station_match else ""
+
                 line = f"{matched_id} {route}".strip()
-                formatted = format_train_message(line, matched_id, delay_val)
+                formatted = format_train_message(line, matched_id, delay_val, station_info)
 
                 results[matched_id] = {
                     "source": "uz-vezemo",
-                    "raw": f"{matched_id} {delay_val}",
+                    "raw": f"{matched_id} {delay_val} {station_info}".strip(),
                     "delay": delay_val,
+                    "station": station_info,
                     "message": formatted
                 }
     except Exception as e:
@@ -327,11 +336,16 @@ def check_telegram():
                         if not is_delay_sufficient(delay_val):
                             continue
 
-                        formatted = format_train_message(line, train_id, delay_val)
+                        # 4. Витягуємо станцію затримки (напр. "з ст. Озерний", "зі ст. Трипілля", "по станції Фастів")
+                        station_match = re.search(r"((?:зі?|від|по)\s+(?:ст\.|станції)\s+[^,\n\(\)]+)", line, re.IGNORECASE)
+                        station_info = station_match.group(1).strip() if station_match else ""
+
+                        formatted = format_train_message(line, train_id, delay_val, station_info)
                         results[train_id] = {
                             "source": "telegram",
-                            "raw": f"{train_id} {delay_val}",
+                            "raw": f"{train_id} {delay_val} {station_info}".strip(),
                             "delay": delay_val,
+                            "station": station_info,
                             "message": formatted
                         }
     except Exception as e:
@@ -367,7 +381,17 @@ def main():
 
             combined_delays = {}
             combined_delays.update(tg_delays)
-            combined_delays.update(web_delays)
+
+            # Оновлюємо даними з сайту, зберігаючи інформацію про станцію з Telegram, якщо її немає на сайті
+            for t_id, web_data in web_delays.items():
+                if t_id in combined_delays and not web_data.get("station"):
+                    tg_station = combined_delays[t_id].get("station", "")
+                    if tg_station:
+                        web_data["station"] = tg_station
+                        web_data["raw"] = f"{t_id} {web_data['delay']} {tg_station}".strip()
+                        route_line = web_data["message"].splitlines()[1]
+                        web_data["message"] = format_train_message(route_line, t_id, web_data["delay"], tg_station)
+                combined_delays[t_id] = web_data
 
             found_info = []
             if web_delays:
@@ -432,4 +456,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
